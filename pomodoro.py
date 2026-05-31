@@ -18,7 +18,7 @@ import os
 import json
 import tkinter as tk
 from tkinter import ttk, messagebox
-from datetime import date, datetime
+from datetime import date
 
 # winsound 仅 Windows 可用；其它平台优雅降级
 try:
@@ -81,6 +81,7 @@ LONG = "long"
 
 PHASE_LABEL = {WORK: "专注工作", SHORT: "短休息", LONG: "长休息"}
 PHASE_COLOR = {WORK: "#d9534f", SHORT: "#5cb85c", LONG: "#428bca"}
+PHASE_CFG_KEY = {WORK: "work_min", SHORT: "short_break_min", LONG: "long_break_min"}
 
 
 class PomodoroApp:
@@ -103,7 +104,26 @@ class PomodoroApp:
         self._build_settings_tab()
 
         self._refresh_timer_display()
+        self._refresh_phase_display()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ----------------------------------------------------------- 辅助方法
+    def _stop_tick(self):
+        """停止计时器，取消待执行的 tick。"""
+        if self._tick_job:
+            self.root.after_cancel(self._tick_job)
+            self._tick_job = None
+
+    def _next_phase(self, completed_work):
+        """根据已完成的工作番茄数，决定下一阶段是短休还是长休。"""
+        if self.phase == WORK:
+            every = max(1, self.cfg["long_break_every"])
+            if completed_work > 0 and completed_work % every == 0:
+                return LONG
+            else:
+                return SHORT
+        else:
+            return WORK
 
     # ------------------------------------------------------------------ 窗口
     def _build_window(self):
@@ -175,20 +195,14 @@ class PomodoroApp:
 
     # ------------------------------------------------------------- 计时核心逻辑
     def _phase_seconds(self, phase):
-        return {
-            WORK: self.cfg["work_min"],
-            SHORT: self.cfg["short_break_min"],
-            LONG: self.cfg["long_break_min"],
-        }[phase] * 60
+        return self.cfg[PHASE_CFG_KEY[phase]] * 60
 
     def toggle(self):
         """开始 / 暂停。"""
         if self.running:
             self.running = False
             self.start_btn.config(text="继续")
-            if self._tick_job:
-                self.root.after_cancel(self._tick_job)
-                self._tick_job = None
+            self._stop_tick()
         else:
             self.running = True
             self.start_btn.config(text="暂停")
@@ -206,13 +220,7 @@ class PomodoroApp:
 
     def reset(self):
         """重置当前阶段到满时长。"""
-        self.running = False
-        if self._tick_job:
-            self.root.after_cancel(self._tick_job)
-            self._tick_job = None
-        self.remaining = self._phase_seconds(self.phase)
-        self.start_btn.config(text="开始")
-        self._refresh_timer_display()
+        self.switch_phase(self.phase)
 
     def skip(self):
         """跳过当前阶段，直接进入下一阶段（不计入统计）。"""
@@ -221,20 +229,17 @@ class PomodoroApp:
     def switch_phase(self, phase):
         """手动切换到指定阶段。"""
         self.running = False
-        if self._tick_job:
-            self.root.after_cancel(self._tick_job)
-            self._tick_job = None
+        self._stop_tick()
         self.phase = phase
         self.remaining = self._phase_seconds(phase)
         self.start_btn.config(text="开始")
         self._refresh_timer_display()
+        self._refresh_phase_display()
 
     def _phase_complete(self):
         """当前阶段自然计时结束。"""
         self.running = False
-        if self._tick_job:
-            self.root.after_cancel(self._tick_job)
-            self._tick_job = None
+        self._stop_tick()
         # 工作阶段完成才计入统计
         if self.phase == WORK:
             self._record_pomodoro()
@@ -244,22 +249,15 @@ class PomodoroApp:
 
     def _advance_phase(self, count_completed):
         """决定下一阶段并切换。count_completed=True 表示是自然结束。"""
-        if self.phase == WORK:
-            if count_completed:
-                self.completed_work += 1
-            # 每 long_break_every 个工作番茄后进入长休息
-            every = max(1, self.cfg["long_break_every"])
-            if self.completed_work > 0 and self.completed_work % every == 0:
-                next_phase = LONG
-            else:
-                next_phase = SHORT
-        else:
-            next_phase = WORK
+        if self.phase == WORK and count_completed:
+            self.completed_work += 1
 
+        next_phase = self._next_phase(self.completed_work)
         self.phase = next_phase
         self.remaining = self._phase_seconds(next_phase)
         self.start_btn.config(text="开始")
         self._refresh_timer_display()
+        self._refresh_phase_display()
         self._refresh_today_summary()
 
         # 自动开始下一阶段
@@ -286,12 +284,9 @@ class PomodoroApp:
     def _notify_phase_end(self):
         """阶段结束弹窗提醒，窗口置顶 + 闪烁。"""
         done_label = PHASE_LABEL[self.phase]
-        # 下一阶段是什么
-        if self.phase == WORK:
-            every = max(1, self.cfg["long_break_every"])
-            nxt = LONG if (self.completed_work + 1) % every == 0 else SHORT
-        else:
-            nxt = WORK
+        # 预测下一阶段（在 completed_work 增加之后）
+        next_count = self.completed_work + 1 if self.phase == WORK else self.completed_work
+        nxt = self._next_phase(next_count)
         msg = f"「{done_label}」结束！\n\n接下来：{PHASE_LABEL[nxt]}"
 
         # 把主窗口顶到前台
@@ -307,15 +302,20 @@ class PomodoroApp:
 
     # -------------------------------------------------------------- 显示刷新
     def _refresh_timer_display(self):
+        """刷新倒计时显示（每秒调用，热路径）。"""
         m, s = divmod(max(0, self.remaining), 60)
-        self.time_var.set(f"{m:02d}:{s:02d}")
+        time_str = f"{m:02d}:{s:02d}"
+        self.time_var.set(time_str)
+        # 标题也显示倒计时，方便最小化时看
+        self.root.title(f"{time_str} · {PHASE_LABEL[self.phase]} · 番茄钟")
+
+    def _refresh_phase_display(self):
+        """刷新阶段相关显示（仅阶段切换时调用，冷路径）。"""
         self.phase_var.set(PHASE_LABEL[self.phase])
         self.phase_label.config(fg=PHASE_COLOR[self.phase])
         every = max(1, self.cfg["long_break_every"])
-        pos = self.completed_work % every + 1 if self.phase == WORK else self.completed_work % every
-        self.round_var.set(f"本轮第 {min(pos, every)}/{every} 个番茄")
-        # 标题也显示倒计时，方便最小化时看
-        self.root.title(f"{self.time_var.get()} · {PHASE_LABEL[self.phase]} · 番茄钟")
+        pos = self.completed_work % every + (1 if self.phase == WORK else 0)
+        self.round_var.set(f"本轮第 {pos}/{every} 个番茄")
 
     def _refresh_today_summary(self):
         key = date.today().isoformat()
@@ -331,7 +331,7 @@ class PomodoroApp:
         rec["minutes"] += self.cfg["work_min"]
 
         # 累加到当前选中的任务
-        sel = self.task_list.curselection() if hasattr(self, "task_list") else ()
+        sel = self.task_list.curselection()
         if sel:
             idx = sel[0]
             if 0 <= idx < len(self.data["tasks"]):
@@ -340,8 +340,7 @@ class PomodoroApp:
 
         save_data(self.data)
         self._refresh_today_summary()
-        if hasattr(self, "_refresh_stats_view"):
-            self._refresh_stats_view()
+        self._refresh_stats_view()
 
     # -------------------------------------------------------------- 任务标签页
     def _build_task_tab(self):
@@ -504,13 +503,13 @@ class PomodoroApp:
         if not self.running:
             self.remaining = self._phase_seconds(self.phase)
             self._refresh_timer_display()
+            self._refresh_phase_display()  # 长休间隔可能变了，刷新轮次显示
         messagebox.showinfo("番茄钟", "设置已保存", parent=self.root)
 
     # -------------------------------------------------------------- 关闭
     def _on_close(self):
         save_data(self.data)
-        if self._tick_job:
-            self.root.after_cancel(self._tick_job)
+        self._stop_tick()
         self.root.destroy()
 
 
